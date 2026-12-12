@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# handoff-kit: AIが交代しても続きから作業できる HANDOFF.md を配る・更新する。
+# 使い方: handoff init [-y] [dir] | update [dir] | prompt [dir]
+set -u
+KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BEGIN='<!-- AUTO:BEGIN -->'; END='<!-- AUTO:END -->'
+# shortcut: 検査は代表的なキー形式だけ。網羅が要るなら gitleaks を併用する。
+SECRET_RE='(sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|(api[_-]?key|secret|token|passw(or)?d)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+_.-]{12,})'
+
+die() { echo "handoff: $*" >&2; exit 1; }
+
+scan_secrets() { # $1=file。見つけたら行番号つきで報告して 1 を返す（値は表示しない）
+  local hits
+  hits=$(grep -nEi "$SECRET_RE" "$1" | cut -d: -f1 | tr '\n' ' ')
+  [ -z "$hits" ] && return 0
+  echo "handoff: 秘密情報らしき文字列を検出しました（$1 の行: $hits）。更新を中止します。削除してから再実行してください。" >&2
+  return 1
+}
+
+in_git() { git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+
+auto_block() { # $1=dir
+  local d="$1"
+  echo "- 更新時刻: $(date '+%Y-%m-%d %H:%M')"
+  if ! in_git "$d"; then
+    echo "- git なし（git init すると、ブランチ・変更・コミットがここに自動で入ります）"
+    return
+  fi
+  local br; br=$(git -C "$d" branch --show-current 2>/dev/null)
+  echo "- ブランチ: ${br:-（detached）}"
+  if git -C "$d" rev-parse --verify -q HEAD >/dev/null; then
+    echo "- HEAD: $(git -C "$d" log -1 --format='%h %s')"
+    local up; up=$(git -C "$d" rev-parse --abbrev-ref '@{u}' 2>/dev/null)
+    if [ -n "$up" ]; then
+      echo "- リモートとの差: $(git -C "$d" rev-list --left-right --count "$up"...HEAD | awk '{print "遅れ "$1" / 進み "$2}')（$up）"
+    else
+      echo "- リモートとの差: upstream 未設定"
+    fi
+  else
+    echo "- HEAD: まだコミットなし"
+  fi
+  local st; st=$(git -C "$d" status --short | head -15)
+  if [ -n "$st" ]; then echo "- 未コミットの変更:"; echo '```'; echo "$st"; echo '```'; else echo "- 未コミットの変更: なし"; fi
+  if git -C "$d" rev-parse --verify -q HEAD >/dev/null; then
+    echo "- 直近のコミット:"; git -C "$d" log -5 --format='  - %h %ad %s' --date=short
+  fi
+  # git 管理外（.gitignore 済み）で作業していると git log に出ないので、直近3日の更新を別に出す
+  local ign; ign=$(cd "$d" && find . -type f -mtime -3 -not -path './.*' -not -path '*/node_modules/*' -not -name .DS_Store -print0 \
+    | xargs -0 ls -t 2>/dev/null | sed 's|^\./||' | git -c core.quotePath=false check-ignore --stdin 2>/dev/null | head -8)
+  [ -n "$ign" ] && { echo "- git管理外で直近3日に更新されたファイル（新しい順）:"; echo "$ign" | sed 's/^/  - /'; }
+}
+
+cmd_update() {
+  local d="${1:-.}"; d="$(cd "$d" && pwd)"; local f="$d/HANDOFF.md"
+  [ -f "$f" ] || die "$f がありません。先に handoff init を実行してください。"
+  scan_secrets "$f" || exit 2
+  grep -qF "$BEGIN" "$f" && grep -qF "$END" "$f" || die "自動更新欄のマーカー（$BEGIN / $END）が $f にありません。"
+  local blk tmp; blk=$(mktemp); tmp=$(mktemp)
+  auto_block "$d" > "$blk"
+  # shortcut: 自動欄を丸ごと差し替える。マーカーは1組だけ想定。
+  awk -v b="$BEGIN" -v e="$END" -v blk="$blk" '
+    $0==b {print; while ((getline l < blk) > 0) print l; skip=1; next}
+    $0==e {skip=0}
+    !skip {print}' "$f" > "$tmp"
+  scan_secrets "$tmp" || { rm -f "$blk" "$tmp"; exit 2; }
+  cat "$tmp" > "$f"; rm -f "$blk" "$tmp"
+}
+
+cmd_prompt() {
+  local d="${1:-.}"; d="$(cd "$d" && pwd)"
+  cat <<P
+このフォルダ（$d）のプロジェクトを、前任のAIから引き継いで作業します。
+最初に AGENTS.md と HANDOFF.md を読んでください。
+その後 git status と git log で HANDOFF.md が現状と合っているか確かめ、食い違いと現在地・次の一手を私に報告してください。
+方針・仕様・設計の変更は、私の確認を取ってから行ってください。
+（フォルダを読めない場合は、HANDOFF.md の内容を以下に貼ります）
+P
+}
+
+cmd_init() {
+  local yes=0; [ "${1:-}" = "-y" ] && { yes=1; shift; }
+  local d="${1:-.}"; d="$(cd "$d" && pwd)"; local name; name=$(basename "$d")
+  local plan=()
+  [ -f "$d/HANDOFF.md" ] && plan+=("HANDOFF.md: 既にあるので何もしない") || plan+=("HANDOFF.md: 新規作成")
+  if [ -f "$d/AGENTS.md" ]; then
+    grep -q 'handoff-kit:begin' "$d/AGENTS.md" && plan+=("AGENTS.md: 既に引き継ぎルールあり。何もしない") || plan+=("AGENTS.md: 末尾に引き継ぎルールを追記")
+  else plan+=("AGENTS.md: 新規作成"); fi
+  for n in CLAUDE.md GEMINI.md; do
+    if [ -f "$d/$n" ] && grep -q '@AGENTS.md' "$d/$n"; then plan+=("$n: 参照済み。何もしない")
+    elif [ -f "$d/$n" ]; then plan+=("$n: 末尾に @AGENTS.md を追記")
+    else plan+=("$n: 新規作成（@AGENTS.md の1行）"); fi
+  done
+  local hook="$d/.claude/settings.local.json"
+  if [ -f "$hook" ] && jq -e '.hooks.Stop[]?.hooks[]? | select(.command|test("handoff.* update"))' "$hook" >/dev/null 2>&1; then
+    plan+=(".claude/settings.local.json: Stop フック設定済み。何もしない")
+  elif [ -f "$hook" ]; then plan+=(".claude/settings.local.json: 既存設定に Stop フックを追加（jq でマージ）")
+  else plan+=(".claude/settings.local.json: 新規作成（Stop フック）"); fi
+  in_git "$d" || plan+=("注意: git がありません。自動欄は時刻のみになります（git init はしません）")
+  if in_git "$d" && command -v gh >/dev/null && git -C "$d" remote get-url origin >/dev/null 2>&1; then
+    local vis; vis=$(cd "$d" && gh repo view --json visibility -q .visibility 2>/dev/null)
+    [ "$vis" = "PUBLIC" ] && plan+=("警告: リポジトリは PUBLIC です。HANDOFF.md が公開されます。内容に注意してください")
+  fi
+  echo "対象: $d"; printf ' - %s\n' "${plan[@]}"
+  if [ $yes -ne 1 ]; then read -r -p "この内容で書き込みますか? [y/N] " a; [ "$a" = y ] || [ "$a" = Y ] || die "中止しました"; fi
+
+  [ -f "$d/HANDOFF.md" ] || sed "s/{{NAME}}/$name/" "$KIT/templates/HANDOFF.md.tmpl" > "$d/HANDOFF.md"
+  if ! grep -qs 'handoff-kit:begin' "$d/AGENTS.md" 2>/dev/null; then
+    [ -s "$d/AGENTS.md" ] && echo >> "$d/AGENTS.md"
+    cat "$KIT/templates/AGENTS.md.tmpl" >> "$d/AGENTS.md"
+  fi
+  for n in CLAUDE.md GEMINI.md; do
+    grep -qs '@AGENTS.md' "$d/$n" 2>/dev/null || { [ -s "$d/$n" ] && echo >> "$d/$n"; echo '@AGENTS.md' >> "$d/$n"; }
+  done
+  # フックは絶対パス指定。個人用の settings.local.json に置くので他マシンへは配られない。
+  local cmd="\"$KIT/handoff\" update \"\$CLAUDE_PROJECT_DIR\" >/dev/null 2>&1 || true"
+  if ! jq -e '.hooks.Stop[]?.hooks[]? | select(.command|test("handoff.* update"))' "$hook" >/dev/null 2>&1; then
+    mkdir -p "$d/.claude"; [ -f "$hook" ] || echo '{}' > "$hook"
+    jq --arg c "$cmd" '.hooks.Stop += [{"hooks":[{"type":"command","command":$c}]}]' "$hook" > "$hook.tmp" && mv "$hook.tmp" "$hook"
+  fi
+  cmd_update "$d"
+  echo "完了。HANDOFF.md の 1〜7 を実際の内容で埋めてください。"
+}
+
+case "${1:-}" in
+  init) shift; cmd_init "$@";;
+  update) shift; cmd_update "$@";;
+  prompt) shift; cmd_prompt "$@";;
+  *) echo "使い方: handoff init [-y] [dir] | update [dir] | prompt [dir]"; exit 1;;
+esac
