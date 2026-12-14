@@ -1,0 +1,22 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        locale: [C.UTF-8, C]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check bash syntax
+        run: bash -n handoff test.sh
+      - name: Run test suite
+        env:
+          LC_ALL: ${{ matrix.locale }}
+        run: ./test.sh
