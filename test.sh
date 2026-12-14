@@ -438,10 +438,8 @@ git -C "${MT_REPO}" commit -qm "init"
 printf 'ign/\n' > "${MT_REPO}/.gitignore"
 mkdir -p -- "${MT_REPO}/ign"
 printf 'old\n' > "${MT_REPO}/ign/older.md"
+sleep 2   # 固定日時だと日がたつと -mtime -3 から外れてテストが壊れるため、相対的な時間差で作る
 printf 'new\n' > "${MT_REPO}/ign/newer.md"
-touch -t 202612130100 "${MT_REPO}/ign/older.md" 2>/dev/null || true
-sleep 1
-touch "${MT_REPO}/ign/newer.md"
 "${K}" init -y --no-hook "${MT_REPO}" >/dev/null
 ign_seq=$(grep -E '^  - ign/(older|newer)\.md$' "${MT_REPO}/HANDOFF.md" | tr '\n' '|')
 assert_eq "BUG-001: gitignore 更新ファイルが新しい順に並ぶ" "  - ign/newer.md|  - ign/older.md|" "${ign_seq}"
@@ -516,6 +514,49 @@ assert_true "doctor: 未記入テンプレート警告が出る" grep -qF 'テ�
 assert_nonzero "doctor: hookエラーログ残存リポは exit 1" "${K}" doctor "${S5G}"
 assert_nonzero "doctor: 不正 JSON の settings.local.json で exit 1" "${K}" doctor "${H_BAD}"
 assert_nonzero "doctor: シンボリックリンク HANDOFF.md で exit 1" "${K}" doctor "${S2}"
+
+echo "=== 4b. 監査2回目の回帰テスト ==="
+
+# SEC-R-001: 存在しないパスで空パスのまま続行しない
+out_np=$("${K}" prompt "${T}/no-such-dir-r1" 2>/dev/null); rc_np=$?
+assert_true "SEC-R-001: prompt は存在しないディレクトリで非0終了" test "${rc_np}" -ne 0
+assert_eq "SEC-R-001: prompt は存在しないディレクトリで標準出力が空" "" "${out_np}"
+out_ni=$("${K}" init -y "${T}/no-such-dir-r1" 2>&1); rc_ni=$?
+assert_true "SEC-R-001: init は存在しないディレクトリで非0終了" test "${rc_ni}" -ne 0
+assert_false "SEC-R-001: init は対象プランを出さない" grep -qF '対象:' <<< "${out_ni}"
+
+# SEC-R-002: .git/handoff.last-error がリンクでも、リンク先を書き換えない
+R2="${T}/sec-r002"
+git_init_repo "${R2}"
+printf '1\n' > "${R2}/f.txt"; git -C "${R2}" add f.txt; git -C "${R2}" commit -qm "init"
+"${K}" init -y --no-hook "${R2}" >/dev/null
+printf 'KEEP\n' > "${T}/r002-victim.txt"
+ln -s "${T}/r002-victim.txt" "${R2}/.git/handoff.last-error"
+printf 'broken\n' > "${R2}/HANDOFF.md"   # AUTO マーカー欠落で更新を失敗させる
+"${K}" update --force --from-hook "${R2}" >/dev/null 2>&1
+assert_eq "SEC-R-002: リンク先ファイルが無傷" "KEEP" "$(cat "${T}/r002-victim.txt")"
+rm -f -- "${R2}/.git/handoff.last-error"
+ln -s "${T}/r002-dangling-target" "${R2}/.git/handoff.last-error"
+"${K}" update --force --from-hook "${R2}" >/dev/null 2>&1
+assert_false "SEC-R-002: ダングリングリンクの先にファイルを作らない" test -e "${T}/r002-dangling-target"
+
+# SEC-R-004: ダングリング HANDOFF.md への prompt --inline を拒否
+R4="${T}/sec-r004"
+git_init_repo "${R4}"
+ln -s "${T}/r004-nowhere" "${R4}/HANDOFF.md"
+assert_nonzero "SEC-R-004: ダングリング HANDOFF.md で prompt --inline は非0" "${K}" prompt --inline "${R4}"
+
+# SEC-R-005: NUL 混入による検査すり抜けの拒否と、通常 URL の誤検知なし
+R5="${T}/sec-r005"
+git_init_repo "${R5}"
+printf 'x\n' > "${R5}/f.txt"; git -C "${R5}" add f.txt; git -C "${R5}" commit -qm "init"
+"${K}" init -y --no-hook "${R5}" >/dev/null
+printf 'a\000 sk-proj-12345678901234567890123\n' >> "${R5}/HANDOFF.md"
+assert_rc "SEC-R-005: NUL を含む HANDOFF.md は更新を拒否(rc=2)" 2 "${K}" update --force "${R5}"
+R5B="${T}/sec-r005b"
+git_init_repo "${R5B}"; "${K}" init -y --no-hook "${R5B}" >/dev/null
+printf '開発サーバー: https://localhost:3000/@vite/client\n' >> "${R5B}/HANDOFF.md"
+assert_rc "SEC-R-005: https://localhost:3000/@vite/client は誤検知しない" 0 "${K}" update --force "${R5B}"
 
 echo "=== 5. git なしPJ ==="
 N="${T}/no-git"

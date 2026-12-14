@@ -20,7 +20,9 @@ cleanup_tmp() {
   fi
   [ -n "${HANDOFF_TMP_DIR:-}" ] && rm -rf -- "${HANDOFF_TMP_DIR}" 2>/dev/null || true
 }
-trap cleanup_tmp EXIT INT TERM
+trap cleanup_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 die() {
   printf 'handoff: %s\n' "$*" >&2
@@ -59,7 +61,7 @@ resolve_script_dir() {
   printf '%s\n' "${dir}"
 }
 
-KIT="$(resolve_script_dir)"
+KIT="$(resolve_script_dir)" || exit 1
 
 resolve_dir() {
   local raw="${1:-.}"
@@ -91,7 +93,7 @@ sh_quote() {
 git_safe() {
   local d="${1}"
   shift
-  git -C "${d}" -c core.fsmonitor=false -c core.quotePath=false "$@"
+  git --no-pager -C "${d}" -c core.fsmonitor=false -c core.quotePath=false "$@"
 }
 
 in_git() {
@@ -174,8 +176,13 @@ scan_secrets() {
   local quiet="${3:-0}"
 
   [ -f "${file}" ] || return 2
+  # NUL を含むと awk/grep が行を切り詰めて検査をすり抜けるため、検査せず拒否する（fail-closed）
+  if [ "$(LC_ALL=C tr -d '\000' < "${file}" | wc -c | tr -d '[:space:]')" != "$(wc -c < "${file}" | tr -d '[:space:]')" ]; then
+    printf 'handoff: %s に NUL バイトが含まれているため、秘密情報の検査ができません。中止します。\n' "${label}" >&2
+    return 2
+  fi
   local masked=""
-  masked=$(make_tmp)
+  masked=$(make_tmp) || exit 1
   awk '{
     line = $0
     sub(/\r$/, "", line)
@@ -187,11 +194,16 @@ scan_secrets() {
   local re_case='(^|[^A-Za-z0-9_])(sk-(proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|sk_(live|test)_[A-Za-z0-9]{16,}|rk_(live|test)_[A-Za-z0-9]{16,}|pk_live_[A-Za-z0-9]{16,}|(AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{25,}|gsk_[A-Za-z0-9]{30,}|sbp_[A-Za-z0-9]{30,})|-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----'
 
   # パス2: 汎用 key/secret/token/password 代入・Bearer・URI 資格情報（大文字小文字無視）
-  local re_nocase='(^|[^A-Za-z0-9_])[A-Za-z0-9_-]*(api[_-]?key|secret([_-][A-Za-z0-9]+)*|token|passw(or)?d|service[_-]?role[_-]?key|private[_-]?key)[[:space:]]*[:=][[:space:]]*["'\''`]?[^[:space:]"'\''`<>$({/.][^[:space:]"'\''`<>]{11,}|Authorization[[:space:]]*:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._~+/=-]{12,}|[a-z][a-z0-9+.-]*://[^[:space:]/@:]+:[^[:space:]@]{4,}@[^[:space:]/]+'
+  local re_nocase='(^|[^A-Za-z0-9_])[A-Za-z0-9_-]*(api[_-]?key|secret([_-][A-Za-z0-9]+)*|token|passw(or)?d|service[_-]?role[_-]?key|private[_-]?key)[[:space:]]*[:=][[:space:]]*["'\''`]?[^[:space:]"'\''`<>$({/.][^[:space:]"'\''`<>]{11,}|Authorization[[:space:]]*:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._~+/=-]{12,}|[a-z][a-z0-9+.-]*://[^[:space:]/@:]+:[^[:space:]/@]{4,}@[^[:space:]/]+'
 
   local h1="" h2="" hits=""
-  h1=$(grep -nE -- "${re_case}" "${masked}" 2>/dev/null | cut -d: -f1 || true)
-  h2=$(grep -nEi -- "${re_nocase}" "${masked}" 2>/dev/null | cut -d: -f1 || true)
+  local g1="" g2="" grc=0
+  g1=$(grep -anE -- "${re_case}" "${masked}" 2>/dev/null); grc=$?
+  [ "${grc}" -le 1 ] || { printf 'handoff: 秘密情報の検査(grep)に失敗しました。中止します。\n' >&2; return 2; }
+  g2=$(grep -anEi -- "${re_nocase}" "${masked}" 2>/dev/null); grc=$?
+  [ "${grc}" -le 1 ] || { printf 'handoff: 秘密情報の検査(grep)に失敗しました。中止します。\n' >&2; return 2; }
+  h1=$(printf '%s\n' "${g1}" | cut -d: -f1)
+  h2=$(printf '%s\n' "${g2}" | cut -d: -f1)
   hits=$(printf '%s\n%s\n' "${h1}" "${h2}" | grep -E '^[0-9]+$' | sort -nu | tr '\n' ' ' | sed 's/[[:space:]]*$//')
 
   [ -z "${hits}" ] && return 0
@@ -290,8 +302,8 @@ auto_block() { # $1=dir
   fi
 
   local diff_u="" diff_s=""
-  diff_u=$(git_safe "${d}" diff --shortstat -- . ':!HANDOFF.md' 2>/dev/null | sed 's/^[[:space:]]*//' || true)
-  diff_s=$(git_safe "${d}" diff --cached --shortstat -- . ':!HANDOFF.md' 2>/dev/null | sed 's/^[[:space:]]*//' || true)
+  diff_u=$(git_safe "${d}" diff --no-ext-diff --no-textconv --shortstat -- . ':!HANDOFF.md' 2>/dev/null | sed 's/^[[:space:]]*//' || true)
+  diff_s=$(git_safe "${d}" diff --cached --no-ext-diff --no-textconv --shortstat -- . ':!HANDOFF.md' 2>/dev/null | sed 's/^[[:space:]]*//' || true)
   if [ -n "${diff_u}" ] || [ -n "${diff_s}" ]; then
     printf '%s\n' "- 差分サマリ: 未ステージ(${diff_u:-なし}) / ステージ済(${diff_s:-なし})"
   fi
@@ -324,10 +336,10 @@ auto_block() { # $1=dir
 
   if [ "${HANDOFF_HIDE_IGNORED:-0}" != "1" ]; then
     local find_tmp="" cand_tmp="" ign_tmp="" mtime_tmp=""
-    find_tmp=$(make_tmp)
-    cand_tmp=$(make_tmp)
-    ign_tmp=$(make_tmp)
-    mtime_tmp=$(make_tmp)
+    find_tmp=$(make_tmp) || exit 1
+    cand_tmp=$(make_tmp) || exit 1
+    ign_tmp=$(make_tmp) || exit 1
+    mtime_tmp=$(make_tmp) || exit 1
 
     (
       cd -- "${d}" && find . \
@@ -410,8 +422,12 @@ record_hook_error() {
   if in_git "${d}"; then
     local gd=""
     gd=$(git_dir_path "${d}")
-    if [ -n "${gd}" ] && [ -d "${gd}" ]; then
-      printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "${msg}" > "${gd}/handoff.last-error" 2>/dev/null || true
+    # リンク先を書き換えないよう、リンクは拒否し、一時ファイル経由の mv で置き換える
+    if [ -n "${gd}" ] && [ -d "${gd}" ] && [ ! -L "${gd}" ] && [ ! -L "${gd}/handoff.last-error" ]; then
+      local et=""
+      et=$(make_tmp "${gd}") || return 0
+      printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "${msg}" > "${et}" 2>/dev/null \
+        && mv -f -- "${et}" "${gd}/handoff.last-error" 2>/dev/null || rm -f -- "${et}" 2>/dev/null || true
     fi
   fi
 }
@@ -441,7 +457,7 @@ cmd_update() {
   done
 
   local d=""
-  d=$(resolve_dir "${dir_arg:-.}")
+  d=$(resolve_dir "${dir_arg:-.}") || exit 1
   local f="${d}/HANDOFF.md"
 
   if [ -L "${f}" ]; then
@@ -477,7 +493,7 @@ cmd_update() {
   fi
 
   local blk=""
-  blk=$(make_tmp)
+  blk=$(make_tmp) || exit 1
   auto_block "${d}" > "${blk}" || die "自動更新欄の生成に失敗しました"
 
   if ! scan_secrets "${blk}" "自動更新欄の生成結果" 0; then
@@ -490,8 +506,8 @@ cmd_update() {
 
   if [ "${force}" -ne 1 ]; then
     local prev_cmp="" new_cmp=""
-    prev_cmp=$(make_tmp)
-    new_cmp=$(make_tmp)
+    prev_cmp=$(make_tmp) || exit 1
+    new_cmp=$(make_tmp) || exit 1
     extract_auto_comparable "${f}" "${prev_cmp}" || true
     awk '$0 !~ /^- 更新時刻:/ { print }' "${blk}" > "${new_cmp}" || true
     if cmp -s -- "${prev_cmp}" "${new_cmp}"; then
@@ -501,7 +517,7 @@ cmd_update() {
   fi
 
   local tmp=""
-  tmp=$(make_tmp "${d}")
+  tmp=$(make_tmp "${d}") || exit 1
   if ! AUTO_BEGIN="${BEGIN}" AUTO_END="${END}" BLK_FILE="${blk}" awk '
     {
       raw = $0
@@ -566,7 +582,7 @@ cmd_prompt() {
   done
 
   local d=""
-  d=$(resolve_dir "${dir_arg:-.}")
+  d=$(resolve_dir "${dir_arg:-.}") || exit 1
   local display_loc="${d}"
   if [ "${redact}" -eq 1 ]; then
     display_loc="プロジェクト: $(basename -- "${d}")"
@@ -574,13 +590,14 @@ cmd_prompt() {
     display_loc="フォルダ: ${d}"
   fi
 
+  # ダングリングリンクも拒否するため、-f の判定より先に確かめる
+  [ "${inline}" -eq 1 ] && reject_symlink "${d}/HANDOFF.md"
   if [ "${inline}" -eq 1 ] && [ -f "${d}/HANDOFF.md" ]; then
-    reject_symlink "${d}/HANDOFF.md"
     cmd_update "${d}" || return $?
   fi
 
   local out=""
-  out=$(make_tmp)
+  out=$(make_tmp) || exit 1
   cat > "${out}" <<P
 このプロジェクト（${display_loc}）を、前任のAIから引き継いで作業します。
 最初に AGENTS.md と HANDOFF.md を読んでください。
@@ -632,7 +649,7 @@ ensure_git_exclude_line() {
     return 0
   fi
   local tmp=""
-  tmp=$(make_tmp "${gd}/info")
+  tmp=$(make_tmp "${gd}/info") || exit 1
   if [ -f "${excl}" ]; then
     cat -- "${excl}" > "${tmp}"
     if [ -s "${tmp}" ] && [ "$(tail -c 1 "${tmp}" | wc -l | tr -d ' ')" -eq 0 ]; then
@@ -650,7 +667,7 @@ atomic_append_file() {
   local dir=""
   dir=$(dirname -- "${target}")
   local tmp=""
-  tmp=$(make_tmp "${dir}")
+  tmp=$(make_tmp "${dir}") || exit 1
   if [ -f "${target}" ]; then
     cat -- "${target}" > "${tmp}"
     if [ -s "${tmp}" ] && [ "$(tail -c 1 "${tmp}" | wc -l | tr -d ' ')" -eq 0 ]; then
@@ -665,7 +682,7 @@ atomic_append_line() {
   local target="${1}"
   local line="${2}"
   local tmp_in=""
-  tmp_in=$(make_tmp)
+  tmp_in=$(make_tmp) || exit 1
   printf '%s\n' "${line}" > "${tmp_in}"
   atomic_append_file "${target}" "${tmp_in}"
 }
@@ -714,7 +731,7 @@ cmd_init() {
   done
 
   local d=""
-  d=$(resolve_dir "${dir_arg:-.}")
+  d=$(resolve_dir "${dir_arg:-.}") || exit 1
   local name=""
   name=$(basename -- "${d}")
 
@@ -822,9 +839,19 @@ cmd_init() {
     [ "${a}" = "y" ] || [ "${a}" = "Y" ] || die "中止しました"
   fi
 
+  # 確認待ちの間にリンクへ差し替えられていないか、書き込み直前にもう一度確かめる
+  reject_symlink "${d}/HANDOFF.md"
+  reject_symlink "${d}/AGENTS.md"
+  [ "${want_claude}" -eq 1 ] && reject_symlink "${d}/CLAUDE.md"
+  [ "${want_gemini}" -eq 1 ] && reject_symlink "${d}/GEMINI.md"
+  if [ "${no_hook}" -eq 0 ]; then
+    reject_symlink "${d}/.claude"
+    reject_symlink "${hook}"
+  fi
+
   if [ ! -f "${d}/HANDOFF.md" ]; then
     local h_tmp=""
-    h_tmp=$(make_tmp "${d}")
+    h_tmp=$(make_tmp "${d}") || exit 1
     render_template_name "${KIT}/templates/HANDOFF.md.tmpl" "${name}" "${h_tmp}" || die "HANDOFF.md の生成に失敗しました"
     [ -s "${h_tmp}" ] || die "HANDOFF.md のテンプレートが空です"
     mv -f -- "${h_tmp}" "${d}/HANDOFF.md" || die "HANDOFF.md の配置に失敗しました"
@@ -844,15 +871,15 @@ cmd_init() {
 
   if [ "${no_hook}" -eq 0 ] && ! has_claude_hook "${hook}"; then
     local qkit=""
-    qkit=$(sh_quote "${KIT}/handoff")
+    qkit=$(sh_quote "${KIT}/handoff") || exit 1
     local cmd="${qkit} update --from-hook -- \"\${CLAUDE_PROJECT_DIR:-.}\""
     mkdir -p -- "${d}/.claude" || die ".claude ディレクトリの作成に失敗しました"
     local h_src="" h_out=""
-    h_out=$(make_tmp "${d}/.claude")
+    h_out=$(make_tmp "${d}/.claude") || exit 1
     if [ -f "${hook}" ] && [ -s "${hook}" ]; then
       h_src="${hook}"
     else
-      h_src=$(make_tmp)
+      h_src=$(make_tmp) || exit 1
       printf '{}\n' > "${h_src}"
     fi
     jq --arg c "${cmd}" '.hooks = (.hooks // {}) | .hooks.Stop = ((.hooks.Stop // []) + [{"hooks":[{"type":"command","command":$c}]}])' "${h_src}" > "${h_out}" || die "Stop フックの JSON 生成に失敗しました"
@@ -888,7 +915,7 @@ cmd_doctor() {
   done
 
   local d=""
-  d=$(resolve_dir "${dir_arg:-.}")
+  d=$(resolve_dir "${dir_arg:-.}") || exit 1
   local errs=0 warns=0
 
   printf 'handoff doctor: %s\n' "${d}"
@@ -950,7 +977,7 @@ cmd_doctor() {
     errs=$((errs + 1))
   elif [ -f "${hook}" ]; then
     if command -v jq >/dev/null 2>&1; then
-      if [ ! -s "${hook}" ] || ! jq empty -- "${hook}" >/dev/null 2>&1; then
+      if [ ! -s "${hook}" ] || ! jq -e 'type == "object"' -- "${hook}" >/dev/null 2>&1; then
         printf '  [ERROR] .claude/settings.local.json が空または不正な JSON です\n'
         errs=$((errs + 1))
       elif has_claude_hook "${hook}"; then
@@ -1048,7 +1075,7 @@ cmd_log() {
   [ -n "${a1}" ] && [ -n "${a2}" ] || die "空の項目は記録できません"
 
   local d=""
-  d=$(resolve_dir "${dir_arg:-.}")
+  d=$(resolve_dir "${dir_arg:-.}") || exit 1
   local f="${d}/HANDOFF.md"
   reject_symlink "${f}"
   [ -f "${f}" ] || die "${f} がありません。先に handoff init を実行してください。"
@@ -1066,13 +1093,14 @@ cmd_log() {
   fi
 
   local entry_tmp=""
-  entry_tmp=$(make_tmp)
+  entry_tmp=$(make_tmp) || exit 1
   printf '%s\n' "${entry}" > "${entry_tmp}"
   scan_secrets "${entry_tmp}" "追記内容" 0 || exit 2
 
   local tmp=""
-  tmp=$(make_tmp "${d}")
-  if ! ENTRY="${entry}" HEADING_RE="${heading_re}" PLACEHOLDER_RE="${placeholder_re}" awk '
+  tmp=$(make_tmp "${d}") || exit 1
+  local rc=0
+  ENTRY="${entry}" HEADING_RE="${heading_re}" PLACEHOLDER_RE="${placeholder_re}" awk '
     BEGIN { found = 0; inserted = 0; check_placeholder = 0 }
     {
       raw = $0
@@ -1101,8 +1129,8 @@ cmd_log() {
     END {
       if (!found || !inserted) exit 3
     }
-  ' "${f}" > "${tmp}"; then
-    local rc=$?
+  ' "${f}" > "${tmp}" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
     if [ "${rc}" -eq 3 ]; then
       die "HANDOFF.md に対象セクション見出しが見つかりません（${heading_re}）"
     fi
