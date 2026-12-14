@@ -52,6 +52,20 @@ handoff log decide "<決定>" "<理由>" [dir] # セクション4（決定ログ
 handoff log switch "<AI名>" "<内容>" [dir] # セクション8（AI交代ログ）に追記
 ```
 
+`handoff --version` でバージョン、各サブコマンドに `--help` を付けると詳しい使い方が出ます。
+
+### 日常の使い方
+
+```bash
+handoff init                                  # 最初の1回（確認つき）
+handoff log decide "DBはNeonにする" "RLSが使えるため"   # 決めたことを残す
+handoff log switch "Codex" "T2のマイグレーションまで引き継ぎ"   # AIが替わったとき
+handoff doctor                                # 制限が近い・AIを替える前に状態を診断
+handoff prompt --inline --copy                # 次のAIに貼る一文（全文つき）をコピー
+```
+
+自動更新欄は Claude Code の Stop フックで自動更新されます（`--no-hook` で無効化）。手で更新したいときは `handoff update`。
+
 AIがフォルダを自動で読むとは限りません。Web UI など読めない環境では `handoff prompt --inline --copy --redact-path` で一発コピーして貼れます。
 
 ## 安全面
@@ -70,6 +84,8 @@ macOS / Linux 両方で動作します:
 ```bash
 ./test.sh
 ```
+
+GitHub Actions（`.github/workflows/test.yml`）が、ubuntu / macOS × `C.UTF-8` / `C` の4通りで毎回 `test.sh` を実行します。
 
 ## ライセンス
 
