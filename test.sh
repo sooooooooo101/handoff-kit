@@ -558,6 +558,38 @@ git_init_repo "${R5B}"; "${K}" init -y --no-hook "${R5B}" >/dev/null
 printf '開発サーバー: https://localhost:3000/@vite/client\n' >> "${R5B}/HANDOFF.md"
 assert_rc "SEC-R-005: https://localhost:3000/@vite/client は誤検知しない" 0 "${K}" update --force "${R5B}"
 
+# SEC-R2-001: 成功時の clear でも、last-error がリンクなら消さずリンク先も触らない
+R6="${T}/sec-r2-001"
+git_init_repo "${R6}"
+printf '1\n' > "${R6}/f.txt"; git -C "${R6}" add f.txt; git -C "${R6}" commit -qm "init"
+"${K}" init -y --no-hook "${R6}" >/dev/null
+printf 'KEEP\n' > "${T}/r2001-victim.txt"
+ln -s "${T}/r2001-victim.txt" "${R6}/.git/handoff.last-error"
+"${K}" update --force --from-hook "${R6}" >/dev/null 2>&1
+assert_true "SEC-R2-001: リンクの last-error は消されず残る" test -L "${R6}/.git/handoff.last-error"
+assert_eq "SEC-R2-001: リンク先が無傷" "KEEP" "$(cat "${T}/r2001-victim.txt")"
+
+# SEC-R2-002: 不正な UTF-8 + 秘密情報でも拒否し、エラー出力に秘密の値を出さない
+R7="${T}/sec-r2-002"
+git_init_repo "${R7}"
+printf '1\n' > "${R7}/f.txt"; git -C "${R7}" add f.txt; git -C "${R7}" commit -qm "init"
+"${K}" init -y --no-hook "${R7}" >/dev/null
+printf 'x\377 sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123\n' >> "${R7}/HANDOFF.md"
+err7=$(LC_ALL=C.UTF-8 "${K}" update --force "${R7}" 2>&1 >/dev/null); rc7=$?
+assert_eq "SEC-R2-002: 不正UTF-8+秘密情報は拒否(rc=2)" "2" "${rc7}"
+assert_false "SEC-R2-002: エラー出力に秘密の値を含まない" grep -qF 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123' <<< "${err7}"
+
+# SEC-R2-003: upstream との差を SHA 経由で正しく出す
+R8="${T}/sec-r2-003"
+git init -q --bare "${R8}.git"
+git_init_repo "${R8}"
+printf '1\n' > "${R8}/f.txt"; git -C "${R8}" add f.txt; git -C "${R8}" commit -qm "init"
+git -C "${R8}" remote add origin "${R8}.git"
+git -C "${R8}" push -q -u origin HEAD 2>/dev/null
+printf '2\n' > "${R8}/f.txt"; git -C "${R8}" commit -qam "local only"
+"${K}" init -y --no-hook "${R8}" >/dev/null
+assert_true "SEC-R2-003: upstream との差(進み1)が出る" grep -qF '進み 1' "${R8}/HANDOFF.md"
+
 echo "=== 5. git なしPJ ==="
 N="${T}/no-git"
 mkdir -p -- "${N}"

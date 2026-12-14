@@ -183,12 +183,13 @@ scan_secrets() {
   fi
   local masked=""
   masked=$(make_tmp) || exit 1
-  awk '{
+  # 不正な UTF-8 でロケール依存の誤動作や、エラー文への行の中身の混入が起きないよう LC_ALL=C で検査する
+  LC_ALL=C awk '{
     line = $0
     sub(/\r$/, "", line)
     if (index(line, "handoff:allow-secret") > 0) print ""
     else print line
-  }' "${file}" > "${masked}" || return 2
+  }' "${file}" > "${masked}" 2>/dev/null || return 2
 
   # パス1: プレフィックス固定トークン・秘密鍵（大文字小文字区別 + 左境界）
   local re_case='(^|[^A-Za-z0-9_])(sk-(proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|sk_(live|test)_[A-Za-z0-9]{16,}|rk_(live|test)_[A-Za-z0-9]{16,}|pk_live_[A-Za-z0-9]{16,}|(AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{25,}|gsk_[A-Za-z0-9]{30,}|sbp_[A-Za-z0-9]{30,})|-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----'
@@ -198,13 +199,18 @@ scan_secrets() {
 
   local h1="" h2="" hits=""
   local g1="" g2="" grc=0
-  g1=$(grep -anE -- "${re_case}" "${masked}" 2>/dev/null); grc=$?
+  g1=$(LC_ALL=C grep -anE -- "${re_case}" "${masked}" 2>/dev/null); grc=$?
   [ "${grc}" -le 1 ] || { printf 'handoff: 秘密情報の検査(grep)に失敗しました。中止します。\n' >&2; return 2; }
-  g2=$(grep -anEi -- "${re_nocase}" "${masked}" 2>/dev/null); grc=$?
+  g2=$(LC_ALL=C grep -anEi -- "${re_nocase}" "${masked}" 2>/dev/null); grc=$?
   [ "${grc}" -le 1 ] || { printf 'handoff: 秘密情報の検査(grep)に失敗しました。中止します。\n' >&2; return 2; }
-  h1=$(printf '%s\n' "${g1}" | cut -d: -f1)
-  h2=$(printf '%s\n' "${g2}" | cut -d: -f1)
+  h1=$(printf '%s\n' "${g1}" | LC_ALL=C cut -d: -f1)
+  h2=$(printf '%s\n' "${g2}" | LC_ALL=C cut -d: -f1)
   hits=$(printf '%s\n%s\n' "${h1}" "${h2}" | grep -E '^[0-9]+$' | sort -nu | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+  # 一致したのに行番号が取れないときは、見逃さず拒否する
+  if [ -z "${hits}" ] && { [ -n "${g1}" ] || [ -n "${g2}" ]; }; then
+    printf 'handoff: 秘密情報の検査結果を解釈できませんでした。中止します。\n' >&2
+    return 2
+  fi
 
   [ -z "${hits}" ] && return 0
   if [ "${quiet}" -ne 1 ]; then
@@ -272,7 +278,9 @@ auto_block() { # $1=dir
     if [ -n "${up}" ]; then
       local up_safe="" counts=""
       up_safe=$(printf '%s\n' "${up}" | sanitize_text)
-      if counts=$(git_safe "${d}" rev-list --left-right --count "${up}...HEAD" 2>/dev/null); then
+      local up_sha=""
+      up_sha=$(git_safe "${d}" rev-parse --verify -q '@{u}^{commit}' 2>/dev/null || true)
+      if [ -n "${up_sha}" ] && counts=$(git_safe "${d}" rev-list --left-right --count "${up_sha}...HEAD" -- 2>/dev/null); then
         local behind_ahead=""
         behind_ahead=$(printf '%s\n' "${counts}" | awk '{print "遅れ "$1" / 進み "$2}')
         printf '%s\n' "- リモートとの差: ${behind_ahead}（${up_safe}）"
@@ -423,7 +431,7 @@ record_hook_error() {
     local gd=""
     gd=$(git_dir_path "${d}")
     # リンク先を書き換えないよう、リンクは拒否し、一時ファイル経由の mv で置き換える
-    if [ -n "${gd}" ] && [ -d "${gd}" ] && [ ! -L "${gd}" ] && [ ! -L "${gd}/handoff.last-error" ]; then
+    if [ -n "${gd}" ] && [ -d "${gd}" ] && [ ! -L "${gd}" ] && [ ! -L "${gd}/handoff.last-error" ] && [ ! -d "${gd}/handoff.last-error" ]; then
       local et=""
       et=$(make_tmp "${gd}") || return 0
       printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "${msg}" > "${et}" 2>/dev/null \
@@ -437,7 +445,8 @@ clear_hook_error() {
   if in_git "${d}"; then
     local gd=""
     gd=$(git_dir_path "${d}")
-    if [ -n "${gd}" ] && [ -f "${gd}/handoff.last-error" ]; then
+    # リンクは消さずに残し、doctor が異常として報告できるようにする
+    if [ -n "${gd}" ] && [ ! -L "${gd}" ] && [ ! -L "${gd}/handoff.last-error" ] && [ -f "${gd}/handoff.last-error" ]; then
       rm -f -- "${gd}/handoff.last-error" 2>/dev/null || true
     fi
   fi
@@ -1171,7 +1180,7 @@ usage_update() {
   cat <<'U'
 使い方: handoff update [--force] [--from-hook] [dir]
   --force           自動更新欄（時刻除く）に差分がなくても書き換える
-  --from-hook       Stop フック経由実行用（失敗時は .git/handoff.last-error に記録して 0 終了）
+  --from-hook       Stop フック経由実行用（更新処理の失敗は .git/handoff.last-error に記録して 0 終了。ディスク満杯・読み取り専用など書き込み自体の失敗は記録できず 1 で終了）
 U
 }
 
