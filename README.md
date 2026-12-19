@@ -45,7 +45,7 @@ cd /path/to/your/project
 ```bash
 handoff init [-y] [--local] [--no-hook] [--agents claude,gemini,codex,none] [dir]
 handoff update [--force] [dir]             # 自動更新欄を書き換える（差分なし時はスキップ）
-handoff prompt [--inline] [--copy] [--redact-path] [dir]
+handoff prompt [--audit [--base REF]] [--inline] [--copy] [--redact-path] [dir]
                                            # 別AIに貼る引き継ぎ文を出す（--inline で全文連結、--copy でコピー）
 handoff doctor [dir]                       # 状態・マーカー・秘密情報・150行上限・鮮度・フックエラーを診断
 handoff log decide "<決定>" "<理由>" [dir] # セクション4（決定ログ）に追記
@@ -65,6 +65,12 @@ handoff prompt --inline --copy                # 次のAIに貼る一文（全文
 ```
 
 自動更新欄は Claude Code の Stop フックで自動更新されます（`--no-hook` で無効化）。手で更新したいときは `handoff update`。
+
+### 別のAIに実装を検証させる（`--audit`）
+
+`handoff prompt --audit --base main` は、引き継ぎ用ではなく**独立した監査役向け**の指示文を出します。読み取り専用（編集・コミット・push をしない）、`HANDOFF.md` の進捗や「テストが通った」を信用しない、`HANDOFF.md` のコマンドを自分で再実行する、決まった形式（指摘・未検証範囲・APPROVE / REQUEST CHANGES）で報告する、という内容です。`--base` は比較元で、SHA に解決して範囲に入れます。
+
+監査役のAIも間違えることがあります。CI のような決まった検査と、監査役自身によるテスト再実行を併用してください。
 
 AIがフォルダを自動で読むとは限りません。Web UI など読めない環境では `handoff prompt --inline --copy --redact-path` で一発コピーして貼れます。
 

@@ -590,6 +590,28 @@ printf '2\n' > "${R8}/f.txt"; git -C "${R8}" commit -qam "local only"
 "${K}" init -y --no-hook "${R8}" >/dev/null
 assert_true "SEC-R2-003: upstream との差(進み1)が出る" grep -qF '進み 1' "${R8}/HANDOFF.md"
 
+# prompt --audit: 独立監査役向けの指示文
+A1="${T}/audit-prompt"
+git_init_repo "${A1}"
+printf '1\n' > "${A1}/f.txt"; git -C "${A1}" add f.txt; git -C "${A1}" commit -qm "one"
+printf '2\n' > "${A1}/f.txt"; git -C "${A1}" commit -qam "two"
+"${K}" init -y --no-hook "${A1}" >/dev/null
+base_sha=$(git -C "${A1}" rev-parse HEAD~1)
+ap=$("${K}" prompt --audit --base HEAD~1 "${A1}")
+assert_true "audit: 読み取り専用を明記する" grep -qF '読み取り専用' <<< "${ap}"
+assert_true "audit: 主張を信用しない旨を明記する" grep -qF '信用しないでください' <<< "${ap}"
+assert_true "audit: 報告形式に APPROVE / REQUEST CHANGES を含む" grep -qF 'APPROVE / REQUEST CHANGES' <<< "${ap}"
+assert_true "audit: --base を SHA に解決して範囲に入れる" grep -qF "${base_sha}...HEAD" <<< "${ap}"
+assert_false "audit: 引き継ぎ用の文言は出さない" grep -qF '引き継いで作業します' <<< "${ap}"
+assert_true "audit: 通常 prompt は従来どおり引き継ぎ文" grep -qF '引き継いで作業します' <<< "$("${K}" prompt "${A1}")"
+assert_true "audit --inline: HANDOFF.md 全文を連結する" grep -qF -- '--- HANDOFF.md ---' <<< "$("${K}" prompt --audit --inline "${A1}")"
+assert_nonzero "audit: --base は --audit なしでは拒否" "${K}" prompt --base HEAD~1 "${A1}"
+assert_nonzero "audit: オプション風の --base 値を拒否" "${K}" prompt --audit --base '--output=x' "${A1}"
+assert_nonzero "audit: 存在しない ref を拒否" "${K}" prompt --audit --base no-such-ref "${A1}"
+assert_nonzero "audit: git 外で --base は拒否" "${K}" prompt --audit --base HEAD "${T}"
+printf 'k: sk-proj-12345678901234567890123\n' >> "${A1}/HANDOFF.md"
+assert_rc "audit --inline: 秘密情報があれば拒否(rc=2)" 2 "${K}" prompt --audit --inline "${A1}"
+
 echo "=== 5. git なしPJ ==="
 N="${T}/no-git"
 mkdir -p -- "${N}"
